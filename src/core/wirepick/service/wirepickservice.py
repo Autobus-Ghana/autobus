@@ -56,12 +56,15 @@ class WirepickSMSService:
 
         return raw
         
-    def _send_with_client_auth(self, phone: str, message: str) -> Dict[str, Any]:
+    def _send_with_client_auth(
+        self, phone: str, message: str, sender_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         """
         Send SMS using client ID and password authentication (legacy method)
         Documentation reference: Page 2-3
         """
         url = f"{self.base_url}/send"
+        from_id = (sender_id or "").strip() or self.sender_id
         
         # Prepare parameters
         params = {
@@ -69,7 +72,7 @@ class WirepickSMSService:
             "password": self.password,
             "phone": phone,
             "text": message,
-            "from": self.sender_id,
+            "from": from_id,
             "flash": "NO",  # Regular SMS, not flash
         }
         
@@ -106,12 +109,15 @@ class WirepickSMSService:
             logger.error(f"Failed to parse Wirepick response: {str(e)}")
             raise WirepickSMSException(f"Invalid response from SMS provider: {str(e)}")
     
-    def _send_with_api_key(self, phone: str, message: str) -> Dict[str, Any]:
+    def _send_with_api_key(
+        self, phone: str, message: str, sender_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         """
         Send SMS using API key authentication (newer method)
         Documentation reference: Page 5-8
         """
         url = f"{self.base_url}/sendsms"
+        from_id = (sender_id or "").strip() or self.sender_id
         
         # Headers with API key
         headers = {
@@ -123,7 +129,7 @@ class WirepickSMSService:
         payload = {
             "phone": phone,
             "text": message,
-            "from": self.sender_id,
+            "from": from_id,
             "flash": "N",  # N for normal SMS, Y for flash
             "dlr": "Y"     # Request delivery report
         }
@@ -168,13 +174,16 @@ class WirepickSMSService:
             logger.error(f"Failed to parse Wirepick JSON response: {str(e)}")
             raise WirepickSMSException(f"Invalid response from SMS provider: {str(e)}")
     
-    def send_sms(self, phone: str, message: str) -> Dict[str, Any]:
+    def send_sms(
+        self, phone: str, message: str, sender_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         """
         Send SMS via Wirepick API
         
         Args:
             phone: Recipient phone number with country code (e.g., 233240115480)
             message: SMS content
+            sender_id: Optional alphanumeric sender override (e.g. merchant brand)
             
         Returns:
             Dict with success status and message ID or error
@@ -185,9 +194,9 @@ class WirepickSMSService:
         
         # Choose authentication method based on configuration
         if self.use_api_key and self.public_key:
-            return self._send_with_api_key(phone, message)
+            return self._send_with_api_key(phone, message, sender_id=sender_id)
         else:
-            return self._send_with_client_auth(phone, message)
+            return self._send_with_client_auth(phone, message, sender_id=sender_id)
     
     def check_message_status(self, msgid: str) -> Dict[str, Any]:
         """
