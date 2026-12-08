@@ -28,7 +28,13 @@ from core.admin.dto.admin_dto import (
     SenderIdRejectRequest,
     TransactionAdminResponse,
 )
+from core.admin.dto.support_dto import (
+    SupportNoteCreate,
+    SupportQueueResponse,
+    SupportUserDetail,
+)
 from core.admin.service.admin_service import AdminService
+from core.admin.service.support_service import SupportService
 from core.auth.dependencies import get_current_user, get_db, require_admin, require_super_admin
 from core.admin.service.owner_resource_service import OwnerResourceService
 from core.admin.dto.automation_request_dto import (
@@ -123,6 +129,32 @@ def delete_merchant(
     _ = admin
     AdminService(db).delete_merchant(merchant_id)
     return {"message": "Merchant deleted"}
+
+
+@admin_routes.get("/support/users", response_model=SupportQueueResponse)
+def support_queue(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    _ = admin
+    return SupportService(db).queue()
+
+
+@admin_routes.get("/support/users/{user_id}", response_model=SupportUserDetail)
+def support_user_detail(
+    user_id: str,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    _ = admin
+    return SupportService(db).detail(user_id)
+
+
+@admin_routes.post("/support/users/{user_id}/notes", response_model=SupportUserDetail)
+def support_add_note(
+    user_id: str,
+    payload: SupportNoteCreate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    return SupportService(db).add_note(user_id, payload, admin)
 
 
 @admin_routes.get("/customers", response_model=List[CustomerResponse])

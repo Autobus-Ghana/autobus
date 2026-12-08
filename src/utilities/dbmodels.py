@@ -55,6 +55,7 @@ _model_modules = [
 	"core.embed.model.embed",
 	"core.ai_workflow.model.ai_workflow",
 	"core.admin.model.automation_request",
+	"core.admin.model.support_note",
 ]
 
 
