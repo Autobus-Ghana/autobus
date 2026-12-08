@@ -4,7 +4,6 @@ import os
 import re
 import smtplib
 import ssl
-import uuid
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -24,7 +23,6 @@ from core.sms_sender_id.model.SmsSenderIdRegistration import (
     SmsSenderIdRegistration,
     SmsSenderIdStatus,
 )
-from core.socialmedia.service.zernio_client import ZernioAPIError, ZernioClient
 from core.user.model.User import User
 from core.wirepick.service.wirepickservice import WirepickSMSException, WirepickSMSService
 from utilities.auth_subject import resolve_internal_user_id
@@ -79,16 +77,6 @@ def _e164(phone: str) -> str:
     return f"+{digits}"
 
 
-def _is_ghana_number(phone_e164: str) -> bool:
-    digits = re.sub(r"\D", "", phone_e164 or "")
-    return digits.startswith("233")
-
-
-def _zernio_destination_unsupported(exc: Exception) -> bool:
-    text = str(exc or "").lower()
-    return "whitelisted destinations" in text or "not included in the messaging profile" in text
-
-
 class CustomerMessagingService:
     """Send custom SMS or email to saved customers by customer ID."""
 
@@ -127,34 +115,9 @@ class CustomerMessagingService:
             raise WirepickSMSException(result.get("error") or "Wirepick SMS failed")
         return str(result.get("status") or "sent").lower()
 
-    def _send_via_zernio(self, *, sender_id: str, phone: str, message: str) -> str:
-        sent = ZernioClient().send_sms(
-            sender_id=sender_id,
-            to=phone,
-            text=message,
-            idempotency_key=str(uuid.uuid4()),
-        )
-        return str(sent.get("status") or "sent").lower()
-
     def _deliver_sms(self, *, sender_id: str, phone: str, message: str) -> str:
-        """
-        Ghana numbers go through Wirepick (Zernio does not whitelist GH).
-        Other destinations use Zernio, with Wirepick fallback if Zernio rejects the region.
-        """
-        if _is_ghana_number(phone):
-            return self._send_via_wirepick(sender_id=sender_id, phone=phone, message=message)
-
-        try:
-            return self._send_via_zernio(sender_id=sender_id, phone=phone, message=message)
-        except ZernioAPIError as exc:
-            if not _zernio_destination_unsupported(exc):
-                raise
-            logger.warning(
-                "Zernio rejected destination %s (%s); falling back to Wirepick",
-                phone,
-                exc,
-            )
-            return self._send_via_wirepick(sender_id=sender_id, phone=phone, message=message)
+        """All customer SMS goes through Wirepick (Meta social channels are separate)."""
+        return self._send_via_wirepick(sender_id=sender_id, phone=phone, message=message)
 
     def send_sms(
         self,
@@ -214,7 +177,7 @@ class CustomerMessagingService:
                         destination=phone,
                     )
                 )
-            except (ZernioAPIError, WirepickSMSException) as exc:
+            except WirepickSMSException as exc:
                 logger.error("SMS error for customer %s: %s", customer.id, exc)
                 results.append(
                     CustomerMessageRecipientResult(

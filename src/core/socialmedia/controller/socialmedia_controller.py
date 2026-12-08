@@ -62,12 +62,9 @@ from core.socialmedia.service.instagram_media_prepare import (
     payload_has_attached_media,
 )
 from core.socialmedia.service.zernio_client import ZernioAPIError
-from core.socialmedia.service.zernio_mapping import ZERNIO_CONNECT_DISABLED, ZERNIO_PLATFORMS
+from core.socialmedia.service.zernio_mapping import ZERNIO_CONNECT_DISABLED
 from core.socialmedia.service.zernio_service import (
-    connect_authorization,
     disconnect_account as disconnect_zernio_account,
-    list_accounts as list_zernio_accounts,
-    posting_integrations,
     read_state,
     record_callback_account,
 )
@@ -242,6 +239,41 @@ async def initiate_oauth_flow(
                 detail="X and Snapchat are not available to link.",
             )
         is_whatsapp_status = platform.strip().lower().replace("_", "-") == "whatsapp-status"
+        # Instagram + WhatsApp use Meta. TikTok/YouTube use Postiz.
+        # Facebook Page connect previously used Zernio; Meta Page Login is not wired yet.
+        if platform_upper == "INSTAGRAM":
+            return _instagram_business_login_connect(internal_user_id, return_to=return_to)
+        if platform_upper == "WHATSAPP" and not is_whatsapp_status:
+            from core.whatsapp.service.meta_embedded_signup_service import (
+                MetaWhatsAppOAuthState,
+                MetaWhatsAppService,
+            )
+
+            svc = MetaWhatsAppService()
+            try:
+                svc.require_config()
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            state = MetaWhatsAppOAuthState.create(internal_user_id, return_to=return_to)
+            return {
+                "authorization_url": svc.build_oauth_dialog_url(state),
+                "platform": "WHATSAPP",
+                "provider": "META_WHATSAPP",
+                "direct_oauth": True,
+                "state": state,
+                "redirect_uri": svc.redirect_uri,
+                "message": (
+                    "Open authorization_url to link WhatsApp via Meta Embedded Signup."
+                ),
+            }
+        if platform_upper == "FACEBOOK":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Facebook Page linking via Meta is not available yet. "
+                    "Use Instagram, TikTok, or YouTube for Digital Marketing."
+                ),
+            )
         if platform_upper in {"TIKTOK", "YOUTUBE"} and postiz_slug:
             try:
                 return await build_native_connect(
@@ -253,26 +285,13 @@ async def initiate_oauth_flow(
             except PostizAPIError as exc:
                 code = exc.status_code if exc.status_code in {400, 404, 502, 503} else 502
                 raise HTTPException(status_code=code, detail=str(exc)) from exc
-        if zernio_slug in ZERNIO_PLATFORMS and not is_whatsapp_status:
-            user = db.query(User).filter(User.id == internal_user_id).first()
-            if not user:
-                raise HTTPException(status_code=404, detail="User not found")
-            try:
-                return connect_authorization(
-                    db,
-                    user,
-                    zernio_slug,
-                    return_to=return_to,
-                )
-            except ZernioAPIError as exc:
-                raise HTTPException(status_code=exc.status_code if exc.status_code < 500 else 502, detail=str(exc)) from exc
 
         if not is_whatsapp_status:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
                     "That platform is not available. "
-                    "Digital Marketing links YouTube, TikTok, Facebook, and Instagram. "
+                    "Digital Marketing links YouTube, TikTok, and Instagram. "
                     "Inbox links Instagram and WhatsApp."
                 ),
             )
@@ -637,20 +656,9 @@ async def zernio_list_accounts(
     jwt_subject: str = Depends(validate_token),
     db: Session = Depends(get_db),
 ):
-    """Connected Zernio accounts for this customer. WhatsApp is listed from /whatsapp/accounts."""
-    internal_user_id = resolve_internal_user_id(db, jwt_subject)
-    return [
-        {
-            "id": row.id,
-            "platform": row.platform,
-            "username": row.username,
-            "name": row.display_name or row.username,
-            "zernio_account_id": row.zernio_account_id,
-            "is_active": row.is_active,
-        }
-        for row in list_zernio_accounts(db, internal_user_id)
-        if row.platform != "whatsapp"
-    ]
+    """Legacy endpoint — Zernio integrations removed. Returns an empty list."""
+    _ = (jwt_subject, db)
+    return []
 
 
 @social_routes.get("/zernio/callback")
@@ -732,9 +740,9 @@ async def postiz_list_integrations(
     jwt_subject: str = Depends(validate_token),
     db: Session = Depends(get_db),
 ):
-    """Connected marketing accounts. Facebook and Instagram come from Zernio. TikTok and YouTube come from Postiz."""
+    """Connected marketing accounts. TikTok/YouTube from Postiz; Instagram from Meta /instagram/accounts."""
     internal_user_id = resolve_internal_user_id(db, jwt_subject)
-    return posting_integrations(db, internal_user_id) + list_native_integrations(internal_user_id, db)
+    return list_native_integrations(internal_user_id, db)
 
 
 @social_routes.get("/postiz/tiktok/creator-info")

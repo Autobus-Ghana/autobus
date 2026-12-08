@@ -2,7 +2,7 @@
 
 Postiz holds the TikTok and Google app credentials and returns the provider
 OAuth URL. Publishing those two platforms goes to Postiz, which calls TikTok
-and YouTube. Instagram, Facebook, and WhatsApp stay on Zernio.
+and YouTube. Instagram and WhatsApp use Meta.
 """
 
 from __future__ import annotations
@@ -265,14 +265,8 @@ def classify_marketing_posts(
     user_id: str,
     payload: Dict[str, Any],
 ) -> Tuple[List[Tuple[Any, Dict[str, Any]]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Split a composer payload into Zernio posts, TikTok/YouTube posts, and unknown posts."""
-    from core.socialmedia.service.zernio_mapping import (
-        ZERNIO_MARKETING_PLATFORMS,
-        ZERNIO_PLATFORMS,
-    )
-    from core.socialmedia.service.zernio_service import find_account
-
-    zernio_posts: List[Tuple[Any, Dict[str, Any]]] = []
+    """Split a composer payload into TikTok/YouTube posts and unknown posts."""
+    _ = (db, user_id)
     native_posts: List[Dict[str, Any]] = []
     unknown: List[Dict[str, Any]] = []
     for post in payload.get("posts") or []:
@@ -281,20 +275,9 @@ def classify_marketing_posts(
         kind = _post_kind(post)
         if kind in NATIVE_POST_PLATFORMS:
             native_posts.append(post)
-            continue
-        integration = post.get("integration") if isinstance(post.get("integration"), dict) else {}
-        account = find_account(db, user_id, str(integration.get("id") or ""))
-        allowed = kind in ZERNIO_MARKETING_PLATFORMS or kind == "instagram"
-        if (
-            account
-            and account.platform in ZERNIO_PLATFORMS
-            and account.platform == ("twitter" if kind == "twitter" else kind)
-            and allowed
-        ):
-            zernio_posts.append((account, post))
         else:
             unknown.append(post)
-    return zernio_posts, native_posts, unknown
+    return [], native_posts, unknown
 
 
 async def publish_marketing_posts(
@@ -302,49 +285,32 @@ async def publish_marketing_posts(
     user_id: str,
     payload: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Publish Facebook and Instagram through Zernio, and TikTok/YouTube through Postiz."""
-    from core.socialmedia.service.zernio_client import ZernioAPIError
-    from core.socialmedia.service.zernio_service import publish_targets, zernio_enabled
-
-    zernio_targets, native_posts, unknown = classify_marketing_posts(db, user_id, payload)
+    """Publish TikTok/YouTube through Postiz. Instagram uses Meta via /instagram/posts."""
+    _, native_posts, unknown = classify_marketing_posts(db, user_id, payload)
     if unknown:
-        raise ZernioAPIError(
-            "One or more selected accounts are not connected. Link them again from Marketing.",
+        raise PostizAPIError(
+            "One or more selected accounts are not connected. "
+            "Link Instagram via Meta, or TikTok/YouTube from Marketing.",
             status_code=400,
         )
-    if not zernio_targets and not native_posts:
-        raise ZernioAPIError("Choose at least one account to post to.", status_code=400)
+    if not native_posts:
+        raise PostizAPIError("Choose at least one TikTok or YouTube account to post to.", status_code=400)
 
     result: Dict[str, Any] = {}
     publish_ids: List[str] = []
-    if zernio_targets:
-        if not zernio_enabled():
-            raise ZernioAPIError(
-                "ZERNIO_API_KEY is not configured. Instagram and Facebook post through Zernio.",
-                status_code=400,
-            )
-        schedule = str(payload.get("type") or "").strip().lower() == "schedule"
-        result["zernio"] = publish_targets(
-            db,
-            user_id,
-            zernio_targets,
-            publish_now=not schedule,
-            scheduled_for=str(payload.get("date") or "") if schedule else None,
+    base_url = postiz_base_url()
+    api_key = resolve_postiz_api_key(user_id, db)
+    if not base_url:
+        raise PostizAPIError("POSTIZ_BASE_URL is not configured", status_code=400)
+    if not api_key:
+        raise PostizAPIError(
+            "No Postiz API key found. Link TikTok or YouTube again from Marketing.",
+            status_code=404,
         )
-    if native_posts:
-        base_url = postiz_base_url()
-        api_key = resolve_postiz_api_key(user_id, db)
-        if not base_url:
-            raise PostizAPIError("POSTIZ_BASE_URL is not configured", status_code=400)
-        if not api_key:
-            raise PostizAPIError(
-                "No Postiz API key found. Link TikTok or YouTube again from Marketing.",
-                status_code=404,
-            )
-        native_payload = {**payload, "posts": native_posts}
-        created = await PostizClient(base_url).create_post(api_key, native_payload)
-        result["postiz"] = created
-        publish_ids = extract_publish_ids(created)
+    native_payload = {**payload, "posts": native_posts}
+    created = await PostizClient(base_url).create_post(api_key, native_payload)
+    result["postiz"] = created
+    publish_ids = extract_publish_ids(created)
     result["tiktok_publish_ids"] = publish_ids
     return result
 
@@ -364,15 +330,8 @@ async def list_recent_marketing_posts(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
 ) -> List[Any]:
-    """Recent posts for the marketing screen.
-
-    TikTok and YouTube come from Postiz. Facebook and Instagram come from Zernio.
-    A missing provider returns nothing from that side instead of hiding the other.
-    """
+    """Recent posts for the marketing screen (TikTok/YouTube via Postiz)."""
     from datetime import datetime, timedelta, timezone
-
-    from core.socialmedia.service.zernio_client import ZernioAPIError
-    from core.socialmedia.service.zernio_service import list_recent_post_rows
 
     now = datetime.now(timezone.utc)
     start = (start_date or "").strip() or (now - timedelta(days=14)).isoformat().replace("+00:00", "Z")
@@ -389,11 +348,4 @@ async def list_recent_marketing_posts(
             logger.warning("[SOCIAL] Postiz list posts failed: %s", exc)
     else:
         logger.info("[SOCIAL] Skipping Postiz recent posts; no API key for this customer")
-
-    try:
-        rows.extend(
-            list_recent_post_rows(db, user_id, start_date=start, end_date=end)
-        )
-    except ZernioAPIError as exc:
-        logger.warning("[SOCIAL] Zernio list posts failed: %s", exc)
     return rows

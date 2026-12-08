@@ -529,14 +529,26 @@ class ConversationListService:
 
         social = social_channel(uid)
         if social:
-            if self._send_zernio_agent_reply(uid, text):
-                return True
+            from core.conversationmanager.service.customer_identity import SOCIAL_CHANNEL_LABELS
+
+            channel_label = SOCIAL_CHANNEL_LABELS.get(social, "customer")
+
+            # Instagram replies use Meta Graph API only.
             if social == "ig":
                 igsid = channel[3:].strip()
-                if not self._send_instagram_agent_reply(merchant_id, igsid, text):
-                    raise CustomerDeliveryError("Failed to send Instagram reply to the customer.")
-                return True
-            raise CustomerDeliveryError("Failed to send the reply to the customer.")
+                if self._send_instagram_agent_reply(merchant_id, igsid, text):
+                    return True
+                if not self._has_meta_instagram_account(merchant_id):
+                    raise CustomerDeliveryError(
+                        "Instagram is not linked via Meta. Open Linked platforms and reconnect Instagram."
+                    )
+                raise CustomerDeliveryError(
+                    f"Failed to send {channel_label} reply to the customer."
+                )
+
+            raise CustomerDeliveryError(
+                f"{channel_label} replies are not available. Reconnect the channel via Meta."
+            )
 
         from core.webhooks.service.whatsapp_service import WhatsAppService
 
@@ -564,6 +576,20 @@ class ConversationListService:
         )
         return True
 
+    def _has_meta_instagram_account(self, merchant_id: str) -> bool:
+        from core.instagram.model.InstagramAccount import InstagramAccount
+
+        return (
+            self.db.query(InstagramAccount.id)
+            .filter(
+                InstagramAccount.user_id == merchant_id,
+                InstagramAccount.is_active.is_(True),
+                InstagramAccount.messaging_enabled.is_(True),
+            )
+            .first()
+            is not None
+        )
+
     def _send_instagram_agent_reply(
         self, merchant_id: str, igsid: str, message: str
     ) -> bool:
@@ -582,18 +608,24 @@ class ConversationListService:
         if not account:
             return False
         svc = InstagramOAuthService()
-        token = svc.decrypt_token(account.access_token_encrypted)
-        return svc.send_text(token, igsid, message)
-
-    def _send_zernio_agent_reply(self, autobus_key: str, message: str) -> bool:
-        from core.socialmedia.service.zernio_client import ZernioAPIError
-        from core.socialmedia.service.zernio_service import send_thread_reply
-
         try:
-            return send_thread_reply(self.db, autobus_key, message)
-        except ZernioAPIError as exc:
-            logger.warning("[CONVERSATION] Zernio reply failed for %s: %s", autobus_key, exc)
+            token = svc.decrypt_token(account.access_token_encrypted)
+            sent = svc.send_text(token, igsid, message)
+        except Exception as exc:
+            logger.warning(
+                "[CONVERSATION] Meta Instagram reply failed merchant=%s igsid=%s: %s",
+                merchant_id,
+                igsid,
+                exc,
+            )
             return False
+        if sent:
+            logger.info(
+                "[CONVERSATION] Delivered agent Instagram reply via Meta merchant=%s customer=%s",
+                merchant_id,
+                igsid,
+            )
+        return sent
 
     def append_human_message_to_session(
         self, user_identifier: str, session_id: int, message: str

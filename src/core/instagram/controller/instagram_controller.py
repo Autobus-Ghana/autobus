@@ -23,14 +23,6 @@ from core.instagram.service.instagram_oauth_service import (
 )
 from core.user.model.User import User
 from core.instagram.service.instagram_publish_service import InstagramPublishService
-from core.socialmedia.service.zernio_client import ZernioAPIError
-from core.socialmedia.service.zernio_service import (
-    connect_authorization,
-    disconnect_account as disconnect_zernio_account,
-    find_account as find_zernio_account,
-    list_accounts as list_zernio_accounts,
-    publish_instagram,
-)
 from utilities.dbconfig import get_db
 
 logger = logging.getLogger(__name__)
@@ -67,12 +59,12 @@ class InstagramAccountResponse(BaseModel):
 
 class InstagramConnectResponse(BaseModel):
     authorization_url: str
-    provider: str = "ZERNIO"
+    provider: str = "META"
     state: str
     redirect_uri: str
     message: str = (
-        "Open authorization_url to link Instagram. "
-        "Inbox messaging and Digital Marketing posting go through Zernio."
+        "Open authorization_url to link Instagram via Meta. "
+        "Inbox messaging and Digital Marketing posting use the Meta Instagram API."
     )
 
 
@@ -317,26 +309,28 @@ async def instagram_connect(
         description="After Instagram returns to the HTTPS callback, send users to the mobile app (`app`) or website (`web`).",
     ),
 ):
-    """Return a Zernio connect URL for Instagram inbox and posting."""
+    """Return a Meta Instagram Business Login URL for inbox messaging and posting."""
     try:
         user_id = resolve_internal_user_id(db, jwt_subject)
         user = db.query(User).filter(User.id == user_id).first()
         if not user:
             raise HTTPException(status_code=404, detail="User not found")
-        payload = connect_authorization(db, user, "instagram", return_to=return_to)
+        svc = InstagramOAuthService()
+        try:
+            svc.require_config()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        state = InstagramOAuthState.create(user_id, return_to=return_to)
         return InstagramConnectResponse(
-            authorization_url=payload["authorization_url"],
-            provider="ZERNIO",
-            state=payload.get("state") or "",
-            redirect_uri=payload.get("redirect_uri") or "",
-            message=payload.get("message")
-            or "Open authorization_url to link Instagram. Inbox messaging and posting go through Zernio.",
+            authorization_url=svc.build_authorize_url(state),
+            provider="META",
+            state=state,
+            redirect_uri=svc.redirect_uri,
+            message=(
+                "Open authorization_url to link Instagram via Meta. "
+                "Inbox messaging and posting use the Meta Instagram API."
+            ),
         )
-    except ZernioAPIError as exc:
-        raise HTTPException(
-            status_code=exc.status_code if exc.status_code < 500 else 502,
-            detail=str(exc),
-        ) from exc
     except HTTPException:
         raise
     except Exception as exc:
@@ -355,25 +349,7 @@ async def list_instagram_accounts(
         .filter(InstagramAccount.user_id == user_id, InstagramAccount.is_active.is_(True))
         .all()
     )
-    listed = [InstagramAccountResponse.model_validate(r) for r in rows]
-    seen = {item.id for item in listed}
-    for account in list_zernio_accounts(db, user_id, "instagram"):
-        if account.id in seen:
-            continue
-        listed.append(
-            InstagramAccountResponse(
-                id=account.id,
-                ig_user_id=account.platform_user_id or account.zernio_account_id,
-                username=account.username,
-                name=account.display_name or account.username,
-                account_type="zernio",
-                is_active=account.is_active,
-                messaging_enabled=account.messaging_enabled,
-                publishing_enabled=account.publishing_enabled,
-                permissions="zernio",
-            )
-        )
-    return listed
+    return [InstagramAccountResponse.model_validate(r) for r in rows]
 
 
 @instagram_routes.delete("/accounts/{account_id}")
@@ -383,8 +359,6 @@ async def disconnect_instagram_account(
     db: Session = Depends(get_db),
 ):
     user_id = resolve_internal_user_id(db, jwt_subject)
-    if disconnect_zernio_account(db, user_id, account_id):
-        return {"status": "ok", "message": "Instagram account disconnected", "provider": "zernio"}
     row = (
         db.query(InstagramAccount)
         .filter(InstagramAccount.id == account_id, InstagramAccount.user_id == user_id)
@@ -400,7 +374,7 @@ async def disconnect_instagram_account(
         logger.warning("[IG] webhook unsubscribe on unlink failed: %s", exc)
     db.delete(row)
     db.commit()
-    return {"status": "ok", "message": "Instagram account disconnected"}
+    return {"status": "ok", "message": "Instagram account disconnected", "provider": "meta"}
 
 
 @instagram_routes.post("/posts", response_model=InstagramPublishResponse)
@@ -422,27 +396,6 @@ async def publish_instagram_post(
             detail="Instagram requires at least one public media URL",
         )
 
-    zernio_account = find_zernio_account(db, user_id, account_id)
-    if zernio_account and zernio_account.platform == "instagram":
-        try:
-            result = publish_instagram(
-                db,
-                zernio_account,
-                caption=body.caption or "",
-                media_urls=media,
-            )
-        except ZernioAPIError as exc:
-            raise HTTPException(
-                status_code=exc.status_code if exc.status_code < 500 else 502,
-                detail=str(exc),
-            ) from exc
-        label = zernio_account.username or zernio_account.display_name or "Instagram"
-        return InstagramPublishResponse(
-            post_id=str(result.get("post_id") or ""),
-            account_id=account_id,
-            message=f"Published to Instagram (@{label})",
-        )
-
     row = (
         db.query(InstagramAccount)
         .filter(
@@ -454,13 +407,6 @@ async def publish_instagram_post(
     )
     if not row:
         raise HTTPException(status_code=404, detail="Instagram account not found")
-
-    media = [u.strip() for u in (body.media_urls or []) if u and str(u).strip()]
-    if not media:
-        raise HTTPException(
-            status_code=400,
-            detail="Instagram requires at least one public media URL",
-        )
 
     try:
         result = InstagramPublishService().publish(
