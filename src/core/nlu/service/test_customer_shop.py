@@ -111,11 +111,12 @@ class ExistingOrderQuestionTests(unittest.TestCase):
             CatalogItem(product_id="2", name="Mira", price="80", stock=1, category="Flats"),
         ]
         text = unavailable_subject_reply("laptops", catalog)
-        self.assertIn("don't have laptops", text.lower())
+        self.assertNotIn("laptops", text.lower())
+        self.assertNotIn("don't have", text.lower())
         self.assertIn("Heels", text)
         self.assertIn("Flats", text)
         self.assertNotIn("Ace", text)
-        self.assertTrue(reply_refuses_catalog(text))
+        self.assertFalse(reply_refuses_catalog(text))
 
     def test_catalog_groups_variation_rows(self):
         from core.nlu.service.customer_shop import format_customer_catalog
@@ -225,8 +226,8 @@ class GiftRecipientIsNotAProductTests(unittest.TestCase):
         from core.nlu.service.customer_shop import plan_catalog_lookup
 
         plan = plan_catalog_lookup("do you have laptops", self._gift_catalog())
-        self.assertEqual(plan.action, "search")
-        self.assertEqual(plan.query.lower(), "laptops")
+        self.assertEqual(plan.action, "browse")
+        self.assertEqual(plan.query, "")
 
     def test_occasion_uses_the_matching_category(self):
         from core.nlu.service.customer_shop import plan_catalog_lookup
@@ -294,8 +295,11 @@ class GiftRecipientIsNotAProductTests(unittest.TestCase):
         from core.nlu.service.customer_shop import plan_catalog_lookup
 
         plan = plan_catalog_lookup("suggest a laptop", self._gift_catalog())
-        self.assertEqual(plan.action, "search")
-        self.assertEqual(plan.query.lower(), "laptop")
+        self.assertEqual(plan.action, "browse")
+        self.assertEqual(plan.query, "")
+        giving = plan_catalog_lookup("I was thinking of giving her something", self._gift_catalog())
+        self.assertEqual(giving.action, "browse")
+        self.assertNotIn("giving", (giving.query or "").lower())
 
     def test_gift_for_girlfriend_uses_her_category(self):
         from core.nlu.service.customer_shop import plan_catalog_lookup

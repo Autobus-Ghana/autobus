@@ -878,22 +878,20 @@ class IntentProcessor:
                 preface = preface or str((slots or {}).get("catalog_preface") or "").strip()
             if plan.action == "category" and plan.category:
                 filtered = filter_catalog_by_category(catalog, plan.category)
-                if not filtered:
-                    return unavailable_subject_reply(plan.category, catalog)
-                catalog = filtered
-                products = [
-                    p
-                    for p in products
-                    if (getattr(p, "category", None) or "").strip().lower()
-                    == plan.category.strip().lower()
-                ]
+                if filtered:
+                    catalog = filtered
+                    products = [
+                        p
+                        for p in products
+                        if (getattr(p, "category", None) or "").strip().lower()
+                        == plan.category.strip().lower()
+                    ]
             elif plan.action == "search" and plan.query:
                 named = resolve_catalog_query(plan.query, catalog)
-                if not named:
-                    return unavailable_subject_reply(plan.query, catalog)
-                catalog = named
-                ids = {item.product_id for item in named}
-                products = [p for p in products if str(p.product_id) in ids]
+                if named:
+                    catalog = named
+                    ids = {item.product_id for item in named}
+                    products = [p for p in products if str(p.product_id) in ids]
 
             self._queue_product_images(products, product_service, per_product=1, total_limit=4)
             try:

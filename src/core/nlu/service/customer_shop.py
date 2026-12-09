@@ -661,6 +661,20 @@ def budget_followup_reply() -> str:
     )
 
 
+def _category_named_in_message(text: str, catalog: Sequence[CatalogItem]) -> str:
+    """A category the shopper named directly, such as 'Ladies' or 'Birthday'."""
+    raw = normalize_shop_text(text)
+    if not raw:
+        return ""
+    for cat in catalog_categories(catalog):
+        cat_l = cat.lower()
+        if raw == cat_l or raw.rstrip("s") == cat_l.rstrip("s"):
+            return cat
+        if re.search(rf"(?<![a-z]){re.escape(cat_l)}(?![a-z])", raw):
+            return cat
+    return ""
+
+
 def match_audience_category(relation: str, catalog: Sequence[CatalogItem]) -> Optional[str]:
     """Map boyfriend → a real 'For him' category when the shop has one."""
     side = _GIFT_RELATIONS.get((relation or "").strip().lower(), "")
@@ -866,7 +880,12 @@ def plan_catalog_lookup(
         cat = match_category_query(slot_prod, catalog)
         if cat:
             return CatalogLookup(action="category", category=cat)
-        return CatalogLookup(action="search", query=slot_prod)
+        if resolve_catalog_query(slot_prod, catalog):
+            return CatalogLookup(action="search", query=slot_prod)
+
+    named_category = _category_named_in_message(user_message, catalog)
+    if named_category:
+        return CatalogLookup(action="category", category=named_category)
 
     relation = extract_named_relation(user_message)
     if relation:
@@ -891,19 +910,12 @@ def plan_catalog_lookup(
         cat = match_category_query(subject, catalog)
         if cat:
             return CatalogLookup(action="category", category=cat)
-        return CatalogLookup(action="search", query=subject)
+        # A word is only searched when it matches a real product. "giving"
+        # does not, so it must not become "We don't have giving".
+        if resolve_catalog_query(subject, catalog):
+            return CatalogLookup(action="search", query=subject)
 
-    if (
-        not (user_message or "").strip()
-        or looks_like_catalog_browse(user_message)
-        or looks_like_generic_stock_inquiry(user_message, catalog)
-    ):
-        return CatalogLookup(action="browse")
-
-    return CatalogLookup(
-        action="followup",
-        reply="Tell me the gift, item, or service you want, and I'll check what we have.",
-    )
+    return CatalogLookup(action="browse", heading="Here's what we have.")
 
 
 def extract_browse_subject(query: str) -> Optional[str]:
@@ -996,21 +1008,19 @@ def _is_searchable_subject(subject: str, user_message: str = "") -> bool:
 
 
 def unavailable_subject_reply(subject: str, catalog: Sequence[CatalogItem]) -> str:
-    """Short refuse when the shopper asked for something the store does not list.
+    """Offer the shop when a message did not match a listed product.
 
-    The label is the named item only. A request such as 'Suggest some for me'
-    is not an item, so it is never quoted back as missing stock.
+    The shopper's words are not repeated. A verb or leftover such as "giving"
+    is not a product name, so it is never filled into "We don't have …".
     """
-    label = (subject or "").strip() or "that"
-    if not _is_searchable_subject(label):
-        return "Tell me the gift, item, or service you want, and I'll check what we have."
+    del subject  # kept so existing callers stay valid; the catalogue is the source
     cats = catalog_categories(catalog)
     if cats:
         return (
-            f"We don't have {label} available right now. "
-            f"We sell: {', '.join(cats[:8])}. Tell me which you'd like to see."
+            f"Here's what we sell: {', '.join(cats[:8])}. "
+            "Tell me which you'd like to see."
         )
-    return f"We don't have {label} available right now."
+    return "Tell me the gift you're looking for and I'll check what we have."
 
 
 def reply_refuses_catalog(reply: str) -> bool:
@@ -1455,9 +1465,10 @@ def _significant_tokens(text: str) -> List[str]:
 
 
 def _tokens_compatible(query_tok: str, product_tok: str) -> bool:
+    """Same word, or a simple plural. 'gift' is not a match inside 'giving'."""
     if query_tok == product_tok:
         return True
-    if len(query_tok) >= 4 and (query_tok in product_tok or product_tok in query_tok):
+    if len(query_tok) >= 3 and query_tok.rstrip("s") == product_tok.rstrip("s"):
         return True
     return False
 
