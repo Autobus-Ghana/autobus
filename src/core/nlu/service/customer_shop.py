@@ -529,6 +529,79 @@ def _strip_trailing_relation(text: str) -> str:
     return raw[: match.start()].strip()
 
 
+_SUGGEST_PREFIXES = (
+    re.compile(r"^(?:please\s+)", re.IGNORECASE),
+    re.compile(r"^(?:can you|could you|would you|will you)\s+", re.IGNORECASE),
+    re.compile(
+        r"^(?:suggest|recommend|show|give|help|pick|choose|surprise)\s+(?:me\s+)?",
+        re.IGNORECASE,
+    ),
+    re.compile(r"^(?:some|any|a few|an|a|the)\s+", re.IGNORECASE),
+    re.compile(
+        r"^(?:ideas?|options?|suggestions?|recommendations?|something|anything)\s*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^(?:i\s+)?(?:want|need|wanna|would like|d like|'d like|id like)"
+        r"\s+(?:to\s+(?:see|buy|get)\s+)?(?:a|an|the|some)?\s*",
+        re.IGNORECASE,
+    ),
+)
+_SUGGEST_SUFFIXES = (
+    re.compile(r"^(?:for\s+me)$", re.IGNORECASE),
+    re.compile(r"\s+for\s+me$", re.IGNORECASE),
+    re.compile(r"\s+please$", re.IGNORECASE),
+)
+
+
+def _strip_suggestion_filler(text: str) -> str:
+    """Drop 'suggest some for me' and leave only a named item, if there is one."""
+    q = normalize_shop_text(text).strip(" ?.!,")
+    if not q:
+        return ""
+    for _ in range(8):
+        nxt = q
+        for pattern in _SUGGEST_PREFIXES:
+            nxt = pattern.sub("", nxt).strip(" ?.!,")
+        for pattern in _SUGGEST_SUFFIXES:
+            nxt = pattern.sub("", nxt).strip(" ?.!,")
+        if nxt == q:
+            break
+        q = nxt
+    return q
+
+
+def _request_has_no_item(text: str) -> bool:
+    remainder = _strip_suggestion_filler(text)
+    return (
+        not remainder
+        or remainder in _GENERIC_GIFT_WORDS
+        or remainder in {"me", "some", "any", "for me"}
+    )
+
+
+def looks_like_open_suggestion(text: str) -> bool:
+    """True when they asked for ideas and did not name an item.
+
+    'Suggest some for me' is a request to browse. It is not a product called
+    'Suggest some for me'.
+    """
+    raw = normalize_shop_text(text)
+    if not raw:
+        return False
+    asked = bool(
+        re.search(
+            r"\b(?:suggest|suggestion|recommend|recommendation|surprise|ideas?|options?)\b",
+            raw,
+        )
+        or re.search(r"\bfor me\b", raw)
+        or re.match(r"^(?:show|help|pick|choose|give) me\b", raw)
+    )
+    if not asked:
+        return False
+    return _request_has_no_item(text)
+
+
 def extract_named_relation(text: str) -> str:
     """Relation when the message is only who they are shopping for.
 
@@ -539,12 +612,20 @@ def extract_named_relation(text: str) -> str:
     key = _relation_key(peeled)
     if key:
         return key
+    match = _TRAILING_RELATION_RE.search(text or "")
+    if not match:
+        return ""
     trimmed = _strip_trailing_relation(text)
     if normalize_shop_text(trimmed) == normalize_shop_text(text):
         return ""
     left = _peel_gift_frames(trimmed)
-    if not left or left in _GENERIC_GIFT_WORDS or leftover_is_generic_catalog_query(left):
-        return _relation_key(_TRAILING_RELATION_RE.search(text or "").group(1)) if _TRAILING_RELATION_RE.search(text or "") else ""
+    if (
+        not left
+        or left in _GENERIC_GIFT_WORDS
+        or leftover_is_generic_catalog_query(left)
+        or _request_has_no_item(left)
+    ):
+        return _relation_key(match.group(1))
     return ""
 
 
@@ -615,9 +696,16 @@ def extract_catalog_subject(text: str) -> str:
     """The item, service, or gift to look up. Empty when they did not name one."""
     if not (text or "").strip():
         return ""
-    if extract_named_relation(text) or is_budget_only_message(text):
+    if (
+        extract_named_relation(text)
+        or is_budget_only_message(text)
+        or looks_like_open_suggestion(text)
+    ):
         return ""
     trimmed = _strip_trailing_relation(text)
+    remainder = _strip_suggestion_filler(trimmed)
+    if remainder and remainder != normalize_shop_text(trimmed):
+        trimmed = remainder
     named = (extract_product_query_name(trimmed) or "").strip()
     if named and named not in _GENERIC_GIFT_WORDS and is_clear_product_subject(named):
         return named
@@ -661,7 +749,7 @@ def plan_catalog_lookup(
     slot_prod = (slot_product or "").strip()
     if (
         slot_prod
-        and is_clear_product_subject(slot_prod)
+        and _is_searchable_subject(slot_prod, user_message)
         and not extract_named_relation(slot_prod)
         and not _relation_key(slot_prod)
     ):
@@ -684,8 +772,12 @@ def plan_catalog_lookup(
     if is_budget_only_message(user_message):
         return CatalogLookup(action="followup", reply=budget_followup_reply())
 
+    if looks_like_open_suggestion(user_message):
+        # "Suggest some for me" asks for ideas. Show the catalogue.
+        return CatalogLookup(action="browse")
+
     subject = extract_catalog_subject(user_message)
-    if subject:
+    if subject and _is_searchable_subject(subject, user_message):
         cat = match_category_query(subject, catalog)
         if cat:
             return CatalogLookup(action="category", category=cat)
@@ -773,9 +865,31 @@ def match_category_query(query: str, catalog: Sequence[CatalogItem]) -> Optional
     return None
 
 
+def _is_searchable_subject(subject: str, user_message: str = "") -> bool:
+    """A catalogue query must be the item itself, never the shopper's sentence."""
+    raw = (subject or "").strip()
+    if not raw or raw.lower() == "that":
+        return False
+    if not is_clear_product_subject(raw) or looks_like_open_suggestion(raw):
+        return False
+    normalized = normalize_shop_text(raw)
+    if re.search(r"\b(?:suggest|recommend|recommendation|surprise|please)\b", normalized):
+        return False
+    message = normalize_shop_text(user_message)
+    if message and normalized == message and len(normalized.split()) > 3:
+        return False
+    return True
+
+
 def unavailable_subject_reply(subject: str, catalog: Sequence[CatalogItem]) -> str:
-    """Short refuse when the shopper asked for something the store does not list."""
+    """Short refuse when the shopper asked for something the store does not list.
+
+    The label is the named item only. A request such as 'Suggest some for me'
+    is not an item, so it is never quoted back as missing stock.
+    """
     label = (subject or "").strip() or "that"
+    if not _is_searchable_subject(label):
+        return "Tell me the gift, item, or service you want, and I'll check what we have."
     cats = catalog_categories(catalog)
     if cats:
         return (
@@ -1362,7 +1476,9 @@ def is_clear_product_subject(name: str) -> bool:
         for marker in ("im at ", "i'm at ", "i am at ", "my location", "deliver to")
     ):
         return False
-    if extract_named_relation(raw) or is_budget_only_message(raw):
+    if extract_named_relation(raw) or is_budget_only_message(raw) or looks_like_open_suggestion(raw):
+        return False
+    if re.search(r"\b(?:suggest|recommend|recommendation|surprise)\b", normalized):
         return False
     if normalized in _GIFT_RELATIONS or normalized in _GENERIC_GIFT_WORDS:
         return False

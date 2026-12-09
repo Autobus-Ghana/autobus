@@ -253,6 +253,39 @@ class GiftRecipientIsNotAProductTests(unittest.TestCase):
         self.assertEqual(plan.action, "followup")
         self.assertNotIn("don't have", plan.reply.lower())
 
+    def test_suggest_some_for_me_browses_instead_of_quoting_the_sentence(self):
+        from core.nlu.service.customer_shop import (
+            looks_like_open_suggestion,
+            plan_catalog_lookup,
+            unavailable_subject_reply,
+        )
+
+        self.assertTrue(looks_like_open_suggestion("Suggest some for me"))
+        self.assertFalse(is_clear_product_subject("Suggest some for me"))
+        plan = plan_catalog_lookup("Suggest some for me", self._gift_catalog())
+        self.assertEqual(plan.action, "browse")
+        self.assertEqual(plan.query, "")
+        refused = unavailable_subject_reply("Suggest some for me", self._gift_catalog())
+        self.assertNotIn("suggest some for me", refused.lower())
+        self.assertNotIn("don't have", refused.lower())
+
+    def test_suggest_a_named_item_still_searches_that_item(self):
+        from core.nlu.service.customer_shop import plan_catalog_lookup
+
+        plan = plan_catalog_lookup("suggest a laptop", self._gift_catalog())
+        self.assertEqual(plan.action, "search")
+        self.assertEqual(plan.query.lower(), "laptop")
+
+    def test_gift_for_girlfriend_uses_her_category(self):
+        from core.nlu.service.customer_shop import plan_catalog_lookup
+
+        catalog = self._gift_catalog() + [
+            CatalogItem(product_id="4", name="Her Box", price="90", stock=2, category="For her"),
+        ]
+        plan = plan_catalog_lookup("I want a gift for my girlfriend", catalog)
+        self.assertEqual(plan.action, "category")
+        self.assertEqual(plan.category, "For her")
+
     def test_classifier_does_not_treat_the_recipient_as_a_product(self):
         intent, slots, _ = classify_customer_shop_intent(
             "My boyfriend",
