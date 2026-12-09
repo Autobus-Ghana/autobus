@@ -324,6 +324,7 @@ class IntentDetector:
         - item_name and product_name must be the product subject only. Never copy the whole message, a location ("I'm at Adenta", "Im at adenta"), or a delivery question ("can you deliver to my location") into those slots. If you cannot tell which product they mean, omit item_name and product_name.
         - "Can you deliver to my location" and similar delivery questions are business_conversation, unless they are about an order already placed (check_order_status).
         - "I'm at Adenta" / "Im at adenta" is a place. If CURRENT_INTENT is create_order, put the place in customer_location and leave item_name empty. Otherwise use business_conversation. It is never a product.
+        - Who they are shopping for is not a product. "my boyfriend", "I'm shopping for my girlfriend", "for my mum", and a budget ("under 200 cedis") are business_conversation. Never copy that sentence into product_name, item_name, or category. view_product and view_products only when they name an item, service, gift, or a catalogue category.
         - "Is this available", "do you have this", a size question, or a product photo is view_product. product_name must be the product, not the whole question.
         - "What products are available" or "can you share pictures" is view_products.
         - A line that starts with "Photo shows this product:" describes their picture. Use it as product_name when it matches something they could buy. Ignore watermarks and phone numbers in the photo.

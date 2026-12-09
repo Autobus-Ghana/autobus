@@ -181,5 +181,87 @@ class LocationAndDeliveryAreNotProductsTests(unittest.TestCase):
         self.assertEqual(slots.get("customer_location"), "adenta")
 
 
+class GiftRecipientIsNotAProductTests(unittest.TestCase):
+    def _gift_catalog(self):
+        return [
+            CatalogItem(product_id="1", name="Valentine's Box", price="100", stock=4, category="Valentine's"),
+            CatalogItem(product_id="2", name="Everyday Box", price="80", stock=3, category="Everyday"),
+            CatalogItem(product_id="3", name="His Box", price="90", stock=2, category="For him"),
+        ]
+
+    def test_boyfriend_is_not_a_product_subject(self):
+        from core.nlu.service.customer_shop import extract_named_relation
+
+        self.assertFalse(is_clear_product_subject("My boyfriend"))
+        self.assertFalse(is_clear_product_subject("I'm shopping for my boyfriend"))
+        self.assertEqual(extract_named_relation("My boyfriend"), "boyfriend")
+        self.assertEqual(extract_named_relation("I'm shopping for my boyfriend"), "boyfriend")
+        self.assertTrue(is_clear_product_subject("mango juice"))
+
+    def test_recipient_reply_does_not_search_the_sentence(self):
+        from core.nlu.service.customer_shop import plan_catalog_lookup
+
+        catalog = self._gift_catalog()
+        for text in ("My boyfriend", "I'm shopping for my boyfriend", "for my boyfriend"):
+            plan = plan_catalog_lookup(text, catalog)
+            self.assertEqual(plan.action, "category", text)
+            self.assertEqual(plan.category, "For him")
+            self.assertNotIn("boyfriend", plan.query.lower())
+            self.assertNotIn(text.lower(), (plan.reply or "").lower())
+
+    def test_recipient_without_audience_category_asks_instead_of_refusing(self):
+        from core.nlu.service.customer_shop import plan_catalog_lookup
+
+        catalog = [
+            CatalogItem(product_id="1", name="Ace", price="100", stock=2, category="Heels"),
+        ]
+        plan = plan_catalog_lookup("My boyfriend", catalog)
+        self.assertEqual(plan.action, "followup")
+        self.assertIn("boyfriend", plan.reply.lower())
+        self.assertNotIn("don't have", plan.reply.lower())
+        self.assertNotIn("my boyfriend", plan.reply.lower())
+
+    def test_named_missing_item_is_refused_by_its_name(self):
+        from core.nlu.service.customer_shop import plan_catalog_lookup
+
+        plan = plan_catalog_lookup("do you have laptops", self._gift_catalog())
+        self.assertEqual(plan.action, "search")
+        self.assertEqual(plan.query.lower(), "laptops")
+
+    def test_occasion_uses_the_matching_category(self):
+        from core.nlu.service.customer_shop import plan_catalog_lookup
+
+        plan = plan_catalog_lookup("Valentine", self._gift_catalog())
+        self.assertEqual(plan.action, "category")
+        self.assertEqual(plan.category, "Valentine's")
+
+    def test_item_for_a_person_searches_the_item_only(self):
+        from core.nlu.service.customer_shop import plan_catalog_lookup
+
+        plan = plan_catalog_lookup("shoes for my boyfriend", [
+            CatalogItem(product_id="1", name="Court Shoe", price="50", stock=2, category="Shoes"),
+        ])
+        self.assertEqual(plan.action, "category")
+        self.assertEqual(plan.category, "Shoes")
+        self.assertNotEqual(plan.query.lower() if plan.query else "", "shoes for my boyfriend")
+
+    def test_budget_is_not_a_product(self):
+        from core.nlu.service.customer_shop import is_budget_only_message, plan_catalog_lookup
+
+        self.assertTrue(is_budget_only_message("under 200 cedis"))
+        plan = plan_catalog_lookup("under 200 cedis", self._gift_catalog())
+        self.assertEqual(plan.action, "followup")
+        self.assertNotIn("don't have", plan.reply.lower())
+
+    def test_classifier_does_not_treat_the_recipient_as_a_product(self):
+        intent, slots, _ = classify_customer_shop_intent(
+            "My boyfriend",
+            catalog=self._gift_catalog(),
+        )
+        self.assertEqual(intent, "business_conversation")
+        self.assertNotIn("product_name", slots)
+        self.assertNotIn("item_name", slots)
+
+
 if __name__ == "__main__":
     unittest.main()

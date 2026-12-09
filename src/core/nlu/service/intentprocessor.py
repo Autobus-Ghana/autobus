@@ -857,63 +857,41 @@ class IntentProcessor:
                     "Ask the shop to sync products from GreenMall, or browse the website directly."
                 )
             catalog = catalog_items_from_products(products)
-            from core.nlu.service.customer_shop import (
-                extract_browse_subject,
-                looks_like_catalog_browse,
-                looks_like_generic_stock_inquiry,
-                match_catalog_in_text,
-                product_group_name,
-                resolve_catalog_query,
-                unavailable_subject_reply,
-            )
+            from core.nlu.service.customer_shop import plan_catalog_lookup
 
-            # Prefer an explicit slot; otherwise see if they asked for a known category.
-            asked_category = (category or "").strip() or match_category_query(user_message, catalog)
-            subject = extract_browse_subject(user_message or "")
-            if asked_category:
-                filtered = filter_catalog_by_category(catalog, asked_category)
+            direct = str((slots or {}).get("direct_reply") or "").strip()
+            if direct:
+                return direct
+            # Search the extracted item or category. Never the shopper's whole sentence.
+            plan = plan_catalog_lookup(
+                user_message or "",
+                catalog,
+                slot_category=str(category or ""),
+                slot_product=str(
+                    (slots or {}).get("product_name") or (slots or {}).get("item_name") or ""
+                ),
+            )
+            if plan.action == "followup":
+                return plan.reply
+            preface = (plan.heading or str((slots or {}).get("catalog_preface") or "")).strip()
+            if plan.action == "category" and plan.category:
+                filtered = filter_catalog_by_category(catalog, plan.category)
                 if not filtered:
-                    return unavailable_subject_reply(asked_category, catalog)
+                    return unavailable_subject_reply(plan.category, catalog)
                 catalog = filtered
                 products = [
                     p
                     for p in products
                     if (getattr(p, "category", None) or "").strip().lower()
-                    == asked_category.strip().lower()
+                    == plan.category.strip().lower()
                 ]
-            elif subject and not looks_like_generic_stock_inquiry(user_message, catalog):
-                # Asked for something specific (e.g. handbags) — match category/name or say no.
-                subject_l = subject.lower()
-                named = [
-                    item
-                    for item in catalog
-                    if subject_l in (item.name or "").lower()
-                    or subject_l in product_group_name(item.name).lower()
-                    or product_group_name(item.name).lower() in subject_l
-                    or subject_l.rstrip("s") in (item.name or "").lower()
-                ]
+            elif plan.action == "search" and plan.query:
+                named = resolve_catalog_query(plan.query, catalog)
                 if not named:
-                    named = resolve_catalog_query(subject, catalog) or match_catalog_in_text(
-                        user_message, catalog
-                    )
-                if named:
-                    catalog = named
-                    ids = {item.product_id for item in named}
-                    products = [p for p in products if str(p.product_id) in ids]
-                else:
-                    # Not in the store's categories / names — refuse without dumping the catalogue.
-                    return unavailable_subject_reply(subject, catalog)
-            elif (
-                (user_message or "").strip()
-                and not looks_like_catalog_browse(user_message)
-                and not looks_like_generic_stock_inquiry(user_message, catalog)
-                and not match_catalog_in_text(user_message, catalog)
-            ):
-                resolved = resolve_catalog_query(user_message, catalog)
-                if resolved:
-                    catalog = resolved
-                    ids = {item.product_id for item in resolved}
-                    products = [p for p in products if str(p.product_id) in ids]
+                    return unavailable_subject_reply(plan.query, catalog)
+                catalog = named
+                ids = {item.product_id for item in named}
+                products = [p for p in products if str(p.product_id) in ids]
 
             self._queue_product_images(products, product_service, per_product=1, total_limit=4)
             try:
@@ -929,6 +907,8 @@ class IntentProcessor:
                 currency=self._catalog_currency(user_data),
                 for_cards=True,
             )
+            if preface:
+                listing = f"{preface} {listing}"
             return self._append_size_note(listing, user_message, products)
         if not products:
             return "📦 No products found in your inventory yet."
@@ -968,24 +948,41 @@ class IntentProcessor:
         owner_id = self._catalog_owner_id(user_id, user_data)
 
         product = None
-        unclear_subject = bool(
-            is_customer
-            and product_name
-            and not product_id
-            and not is_clear_product_subject(str(product_name))
-        )
-        if unclear_subject:
+        # A recipient, a budget, or the whole sentence is not a product name.
+        # Re-plan from intent and search only the extracted item or category.
+        if is_customer and not product_id and (
+            not product_name or not is_clear_product_subject(str(product_name))
+        ):
             owned = self._owned_products(product_service, owner_id, user_id, limit=50)
             catalog = catalog_items_from_products(owned)
-            cat = match_category_query(str(product_name or user_message or ""), catalog)
-            if cat:
+            from core.nlu.service.customer_shop import plan_catalog_lookup
+
+            plan = plan_catalog_lookup(
+                user_message or "",
+                catalog,
+                slot_category=str((slots or {}).get("category") or ""),
+                slot_product=str(product_name or "") if is_clear_product_subject(str(product_name or "")) else "",
+            )
+            if plan.action == "followup":
+                return plan.reply
+            if plan.action in {"category", "browse"}:
+                forwarded = dict(slots or {})
+                if plan.category:
+                    forwarded["category"] = plan.category
+                if plan.heading:
+                    forwarded["catalog_preface"] = plan.heading
+                forwarded.pop("product_name", None)
                 return self._handle_view_products(
                     user_id,
-                    {**(slots or {}), "category": cat},
+                    forwarded,
                     user_data=user_data,
                     user_message=user_message,
                 )
-            return unavailable_subject_reply(str(product_name or "that"), catalog)
+            if plan.action == "search" and plan.query:
+                product_name = plan.query
+                slots = {**(slots or {}), "product_name": plan.query}
+            elif not is_clear_product_subject(str(product_name or "")):
+                return unavailable_subject_reply("that", catalog)
         product = self._find_product(product_service, slots, user_id=owner_id)
         if is_customer and product and (self._embed_catalog_mode(owner_id) or "managed") == "synced":
             if not getattr(product, "external_id", None):
@@ -997,10 +994,8 @@ class IntentProcessor:
             if not matches:
                 owned = self._owned_products(product_service, owner_id, user_id, limit=100)
                 catalog = catalog_items_from_products(owned)
-                # "what heels do you have" often lands here as view_product — treat as category browse.
-                cat = match_category_query(str(product_name), catalog) or match_category_query(
-                    user_message or "", catalog
-                )
+                # "heels" lands here as view_product — treat a real category name as browse.
+                cat = match_category_query(str(product_name), catalog)
                 if cat:
                     return self._handle_view_products(
                         user_id,
@@ -1040,17 +1035,28 @@ class IntentProcessor:
             if is_customer:
                 owned = self._owned_products(product_service, owner_id, user_id, limit=50)
                 catalog = catalog_items_from_products(owned)
-                cat = match_category_query(str(label), catalog) or match_category_query(
-                    user_message or "", catalog
+                from core.nlu.service.customer_shop import plan_catalog_lookup
+
+                plan = plan_catalog_lookup(
+                    user_message or "",
+                    catalog,
+                    slot_product=str(product_name or "") if is_clear_product_subject(str(product_name or "")) else "",
                 )
-                if cat:
+                if plan.action == "followup":
+                    return plan.reply
+                if plan.action == "category" and plan.category:
                     return self._handle_view_products(
                         user_id,
-                        {**(slots or {}), "category": cat},
+                        {**(slots or {}), "category": plan.category},
                         user_data=user_data,
                         user_message=user_message,
                     )
-                return unavailable_subject_reply(str(label), catalog)
+                named = plan.query if plan.action == "search" and plan.query else ""
+                if not named and is_clear_product_subject(str(label)):
+                    named = str(label)
+                if not named:
+                    return "Tell me the gift, item, or service you want, and I'll check what we have."
+                return unavailable_subject_reply(named, catalog)
             if product_id:
                 return f"❌ Product '{product_id}' not found"
             return "❌ Product ID, inventory ID, or product name is required"

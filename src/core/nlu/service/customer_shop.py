@@ -396,9 +396,319 @@ def catalog_categories(catalog: Sequence[CatalogItem]) -> List[str]:
     return out
 
 
+# Who the gift is for. Value is the audience side used to pick a catalogue
+# category such as "For him" / "For her". Empty means no gendered category.
+_GIFT_RELATIONS = {
+    "boyfriend": "him",
+    "bf": "him",
+    "husband": "him",
+    "fiance": "him",
+    "fiancé": "him",
+    "dad": "him",
+    "daddy": "him",
+    "father": "him",
+    "brother": "him",
+    "son": "him",
+    "grandpa": "him",
+    "grandfather": "him",
+    "uncle": "him",
+    "nephew": "him",
+    "him": "him",
+    "man": "him",
+    "men": "him",
+    "guy": "him",
+    "guys": "him",
+    "girlfriend": "her",
+    "gf": "her",
+    "wife": "her",
+    "fiancee": "her",
+    "fiancée": "her",
+    "mom": "her",
+    "mum": "her",
+    "mummy": "her",
+    "mother": "her",
+    "sister": "her",
+    "daughter": "her",
+    "grandma": "her",
+    "grandmother": "her",
+    "aunt": "her",
+    "aunty": "her",
+    "auntie": "her",
+    "niece": "her",
+    "her": "her",
+    "woman": "her",
+    "women": "her",
+    "lady": "her",
+    "ladies": "her",
+    "partner": "",
+    "spouse": "",
+    "friend": "",
+    "best friend": "",
+    "colleague": "",
+    "coworker": "",
+    "boss": "",
+    "baby": "",
+    "kid": "",
+    "child": "",
+    "kids": "",
+    "children": "",
+    "them": "",
+    "family": "",
+}
+
+_GENERIC_GIFT_WORDS = frozenset(
+    {
+        "gift",
+        "gifts",
+        "present",
+        "presents",
+        "something",
+        "anything",
+        "stuff",
+        "things",
+        "item",
+        "items",
+        "product",
+        "products",
+    }
+)
+
+_GIFT_FRAME_RES = (
+    re.compile(r"^(?:hi|hello|hey)[,!\s]+", re.IGNORECASE),
+    re.compile(r"^(?:please\s+)", re.IGNORECASE),
+    re.compile(r"^(?:i(?:'m| am|m)|we(?:'re| are))\s+", re.IGNORECASE),
+    re.compile(r"^just\s+", re.IGNORECASE),
+    re.compile(r"^(?:shopping|looking|buying|searching)\s+for\s+", re.IGNORECASE),
+    re.compile(r"^(?:a|the)\s+(?:gift|present|item|something)\s+for\s+", re.IGNORECASE),
+    re.compile(r"^(?:it(?:'s| is)|this is|its)\s+for\s+", re.IGNORECASE),
+    re.compile(r"^for\s+", re.IGNORECASE),
+    re.compile(r"^(?:my|our|the|a|an)\s+", re.IGNORECASE),
+)
+
+_TRAILING_RELATION_RE = re.compile(
+    r"\s+for\s+(?:my\s+|our\s+|the\s+|a\s+|an\s+)?(.+)$",
+    re.IGNORECASE,
+)
+
+_BUDGET_ONLY_RE = re.compile(
+    r"^(?:my\s+)?(?:budget(?:\s+is|\s+of)?\s+)?"
+    r"(?:under|below|around|about|less than|up to|max(?:imum)?\s+)?"
+    r"(?:ghs|ghc|cedis|₵|gh₵)?\s*\d[\d,]*(?:\.\d+)?\s*(?:ghs|ghc|cedis|₵|gh₵)?$",
+    re.IGNORECASE,
+)
+
+
+def _relation_key(text: str) -> str:
+    key = normalize_shop_text(text).strip(" ?.!,")
+    key = re.sub(r"^(?:my|our|the|a|an)\s+", "", key).strip()
+    return key if key in _GIFT_RELATIONS else ""
+
+
+def _peel_gift_frames(text: str) -> str:
+    q = normalize_shop_text(text).strip(" ?.!,")
+    if not q:
+        return ""
+    for _ in range(8):
+        peeled = q
+        for pattern in _GIFT_FRAME_RES:
+            peeled = pattern.sub("", peeled).strip(" ?.!,")
+        if peeled == q:
+            break
+        q = peeled
+    return q
+
+
+def _strip_trailing_relation(text: str) -> str:
+    """Drop a trailing 'for my boyfriend' so the leftover can be the real item."""
+    raw = (text or "").strip()
+    match = _TRAILING_RELATION_RE.search(raw)
+    if not match:
+        return raw
+    if not _relation_key(match.group(1)):
+        return raw
+    return raw[: match.start()].strip()
+
+
+def extract_named_relation(text: str) -> str:
+    """Relation when the message is only who they are shopping for.
+
+    'my boyfriend' and 'I'm shopping for my boyfriend' → 'boyfriend'.
+    'shoes for my boyfriend' is a product ask and returns ''.
+    """
+    peeled = _peel_gift_frames(text)
+    key = _relation_key(peeled)
+    if key:
+        return key
+    trimmed = _strip_trailing_relation(text)
+    if normalize_shop_text(trimmed) == normalize_shop_text(text):
+        return ""
+    left = _peel_gift_frames(trimmed)
+    if not left or left in _GENERIC_GIFT_WORDS or leftover_is_generic_catalog_query(left):
+        return _relation_key(_TRAILING_RELATION_RE.search(text or "").group(1)) if _TRAILING_RELATION_RE.search(text or "") else ""
+    return ""
+
+
+def is_budget_only_message(text: str) -> bool:
+    """True for 'budget is 200' / 'under 150 cedis' with no item named."""
+    t = normalize_shop_text(text)
+    if not t or extract_named_relation(text):
+        return False
+    if looks_like_order_request(text) or looks_like_catalog_browse(text):
+        return False
+    return _BUDGET_ONLY_RE.match(t) is not None
+
+
+def _who_phrase(relation: str) -> str:
+    who = (relation or "").strip()
+    if who in {"him", "her", "them"}:
+        return who
+    return f"your {who}" if who else "them"
+
+
+def recipient_followup_reply(relation: str) -> str:
+    who = _who_phrase(relation)
+    return (
+        f"Got it — a gift for {who}. "
+        "Tell me the occasion and your budget, or the kind of gift you want, "
+        "and I'll check what we have."
+    )
+
+
+def budget_followup_reply() -> str:
+    return (
+        "Noted. Tell me the occasion or the gift you want, and I'll check what we have."
+    )
+
+
+def match_audience_category(relation: str, catalog: Sequence[CatalogItem]) -> Optional[str]:
+    """Map boyfriend → a real 'For him' category when the shop has one."""
+    side = _GIFT_RELATIONS.get((relation or "").strip().lower(), "")
+    if not side:
+        return None
+    hints = {
+        "him": ("for him", "him", "for men", "men", "for guys", "guys"),
+        "her": ("for her", "her", "for women", "women", "for ladies", "ladies"),
+    }[side]
+    best = ""
+    best_len = -1
+    for cat in catalog_categories(catalog):
+        cat_l = cat.lower().strip()
+        for hint in hints:
+            if re.search(rf"(?<![a-z]){re.escape(hint)}(?![a-z])", cat_l) and len(hint) > best_len:
+                best = cat
+                best_len = len(hint)
+    return best or None
+
+
+@dataclass(frozen=True)
+class CatalogLookup:
+    """Catalogue search decided from the shopper's intent, never the raw sentence."""
+
+    action: str  # browse | category | search | followup
+    category: str = ""
+    query: str = ""
+    reply: str = ""
+    heading: str = ""
+
+
+def extract_catalog_subject(text: str) -> str:
+    """The item, service, or gift to look up. Empty when they did not name one."""
+    if not (text or "").strip():
+        return ""
+    if extract_named_relation(text) or is_budget_only_message(text):
+        return ""
+    trimmed = _strip_trailing_relation(text)
+    named = (extract_product_query_name(trimmed) or "").strip()
+    if named and named not in _GENERIC_GIFT_WORDS and is_clear_product_subject(named):
+        return named
+    subject = (extract_browse_subject(trimmed) or "").strip()
+    key = normalize_shop_text(subject)
+    if not key or key in _GENERIC_GIFT_WORDS or key in _GIFT_RELATIONS:
+        return ""
+    if not is_clear_product_subject(subject):
+        return ""
+    return subject
+
+
+def plan_catalog_lookup(
+    user_message: str,
+    catalog: Sequence[CatalogItem],
+    *,
+    slot_category: str = "",
+    slot_product: str = "",
+) -> CatalogLookup:
+    """Decide the catalogue search from extracted intent.
+
+    The raw message is never the search string. A recipient ('my boyfriend'),
+    a budget, or a whole sentence stays out of the product lookup.
+    """
+    slot_cat = (slot_category or "").strip()
+    if slot_cat and not extract_named_relation(slot_cat) and not _relation_key(slot_cat):
+        matched = None
+        for cat in catalog_categories(catalog):
+            if cat.lower() == slot_cat.lower():
+                matched = cat
+                break
+        if not matched and (is_clear_product_subject(slot_cat) or len(slot_cat.split()) <= 3):
+            matched = match_category_query(slot_cat, catalog)
+        if matched:
+            relation = extract_named_relation(user_message)
+            heading = ""
+            if relation and match_audience_category(relation, catalog) == matched:
+                heading = f"For {_who_phrase(relation)}, here's what we have."
+            return CatalogLookup(action="category", category=matched, heading=heading)
+
+    slot_prod = (slot_product or "").strip()
+    if (
+        slot_prod
+        and is_clear_product_subject(slot_prod)
+        and not extract_named_relation(slot_prod)
+        and not _relation_key(slot_prod)
+    ):
+        cat = match_category_query(slot_prod, catalog)
+        if cat:
+            return CatalogLookup(action="category", category=cat)
+        return CatalogLookup(action="search", query=slot_prod)
+
+    relation = extract_named_relation(user_message)
+    if relation:
+        audience = match_audience_category(relation, catalog)
+        if audience:
+            return CatalogLookup(
+                action="category",
+                category=audience,
+                heading=f"For {_who_phrase(relation)}, here's what we have.",
+            )
+        return CatalogLookup(action="followup", reply=recipient_followup_reply(relation))
+
+    if is_budget_only_message(user_message):
+        return CatalogLookup(action="followup", reply=budget_followup_reply())
+
+    subject = extract_catalog_subject(user_message)
+    if subject:
+        cat = match_category_query(subject, catalog)
+        if cat:
+            return CatalogLookup(action="category", category=cat)
+        return CatalogLookup(action="search", query=subject)
+
+    if (
+        not (user_message or "").strip()
+        or looks_like_catalog_browse(user_message)
+        or looks_like_generic_stock_inquiry(user_message, catalog)
+    ):
+        return CatalogLookup(action="browse")
+
+    return CatalogLookup(
+        action="followup",
+        reply="Tell me the gift, item, or service you want, and I'll check what we have.",
+    )
+
+
 def extract_browse_subject(query: str) -> Optional[str]:
     """Pull the subject from 'what shoes do you have' → 'shoes'."""
-    q = normalize_shop_text(query)
+    if extract_named_relation(query) or is_budget_only_message(query):
+        return None
+    q = normalize_shop_text(_strip_trailing_relation(query))
     if not q:
         return None
     for prefix in (
@@ -420,15 +730,38 @@ def extract_browse_subject(query: str) -> Optional[str]:
         if q.endswith(suffix):
             q = q[: -len(suffix)]
     q = q.strip(" ?.!,")
-    if not q or q in {"products", "product", "items", "stuff", "things", "everything", "catalogue", "catalog"}:
+    q = re.sub(r"^(?:my|our|the|a|an)\s+", "", q).strip()
+    if not q or q in {
+        "products",
+        "product",
+        "items",
+        "stuff",
+        "things",
+        "everything",
+        "catalogue",
+        "catalog",
+        *_GENERIC_GIFT_WORDS,
+    }:
+        return None
+    if q in _GIFT_RELATIONS:
         return None
     return q
 
 
 def match_category_query(query: str, catalog: Sequence[CatalogItem]) -> Optional[str]:
-    """Return a store category when the shopper asked for that kind of product."""
-    q = extract_browse_subject(query) or normalize_shop_text(query)
+    """Return a store category when the shopper asked for that kind of product.
+
+    The whole message is not a category. 'my boyfriend' must not match a
+    category just because the sentence is long enough to contain a word.
+    """
+    if extract_named_relation(query) or is_budget_only_message(query):
+        return None
+    q = extract_browse_subject(query) or ""
     if not q:
+        raw = normalize_shop_text(query)
+        if raw and len(raw.split()) <= 3 and raw not in _GIFT_RELATIONS and raw not in _GENERIC_GIFT_WORDS:
+            q = raw
+    if not q or q in _GIFT_RELATIONS or q in _GENERIC_GIFT_WORDS:
         return None
     for cat in catalog_categories(catalog):
         cat_l = cat.lower()
@@ -1029,6 +1362,15 @@ def is_clear_product_subject(name: str) -> bool:
         for marker in ("im at ", "i'm at ", "i am at ", "my location", "deliver to")
     ):
         return False
+    if extract_named_relation(raw) or is_budget_only_message(raw):
+        return False
+    if normalized in _GIFT_RELATIONS or normalized in _GENERIC_GIFT_WORDS:
+        return False
+    trimmed = normalize_shop_text(_strip_trailing_relation(raw))
+    if trimmed and trimmed != normalized:
+        # "shoes for my boyfriend" names a person as well as an item.
+        # The sentence itself is not the product.
+        return False
     if looks_like_order_request(raw):
         subject = normalize_shop_text(extract_product_query_name(raw))
         if subject != normalized:
@@ -1085,6 +1427,12 @@ def classify_customer_shop_intent(
 
     if is_shop_thanks(text):
         return "goodbye", {}, []
+
+    # "My boyfriend" / "I'm shopping for my girlfriend" names a person, not a product.
+    if extract_named_relation(text) or is_budget_only_message(text):
+        if current == "create_order":
+            return "create_order", {}, []
+        return "business_conversation", {}, []
 
     # Delivery and location are not products. Never scan the sentence for a catalog hit.
     if looks_like_delivery_question(text):

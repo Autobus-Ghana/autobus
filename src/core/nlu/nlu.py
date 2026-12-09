@@ -25,7 +25,9 @@ from core.nlu.service.customer_shop import (
     catalog_items_from_products,
     classify_customer_shop_intent,
     format_customer_catalog,
+    extract_named_relation,
     extract_stated_location,
+    is_budget_only_message,
     is_clear_product_subject,
     is_questionish_product_name,
     is_shop_cancel,
@@ -1220,6 +1222,25 @@ class AutobusNLUSystem:
                     missing_slots = []
             elif not image_override:
                 extracted_slots = scrub_non_product_slots(extracted_slots, user_message or "")
+            if not image_override and (
+                extract_named_relation(user_message) or is_budget_only_message(user_message)
+            ):
+                # Person and budget answers are not catalogue queries.
+                from core.nlu.service.customer_shop import plan_catalog_lookup
+
+                plan = plan_catalog_lookup(user_message or "", customer_catalog)
+                missing_slots = []
+                if plan.action == "category" and plan.category:
+                    intent = "view_products"
+                    extracted_slots = {"category": plan.category}
+                    if plan.heading:
+                        extracted_slots["catalog_preface"] = plan.heading
+                elif plan.reply:
+                    intent = "view_products"
+                    extracted_slots = {"direct_reply": plan.reply}
+                else:
+                    intent = "business_conversation"
+                    extracted_slots = {}
             if (
                 not image_override
                 and (media_context.get("image_base64") or media_context.get("image_url"))
