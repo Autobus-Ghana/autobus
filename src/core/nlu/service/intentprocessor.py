@@ -873,7 +873,9 @@ class IntentProcessor:
             )
             if plan.action == "followup":
                 return plan.reply
-            preface = (plan.heading or str((slots or {}).get("catalog_preface") or "")).strip()
+            preface = (plan.heading or "").strip()
+            if plan.action != "browse":
+                preface = preface or str((slots or {}).get("catalog_preface") or "").strip()
             if plan.action == "category" and plan.category:
                 filtered = filter_catalog_by_category(catalog, plan.category)
                 if not filtered:

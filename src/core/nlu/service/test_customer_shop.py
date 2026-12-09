@@ -253,6 +253,27 @@ class GiftRecipientIsNotAProductTests(unittest.TestCase):
         self.assertEqual(plan.action, "followup")
         self.assertNotIn("don't have", plan.reply.lower())
 
+    def test_what_else_browses_the_catalogue_instead_of_searching_else(self):
+        from core.nlu.service.customer_shop import (
+            content_words,
+            plan_catalog_lookup,
+            unavailable_subject_reply,
+        )
+
+        self.assertEqual(content_words("what else do you have"), [])
+        self.assertFalse(is_clear_product_subject("else"))
+        plan = plan_catalog_lookup(
+            "what else do you have",
+            self._gift_catalog(),
+            slot_category="Ladies",
+        )
+        self.assertEqual(plan.action, "browse")
+        self.assertEqual(plan.query, "")
+        self.assertIn("what else", plan.heading.lower())
+        refused = unavailable_subject_reply("else", self._gift_catalog())
+        self.assertNotIn("else", refused.lower())
+        self.assertNotIn("don't have", refused.lower())
+
     def test_suggest_some_for_me_browses_instead_of_quoting_the_sentence(self):
         from core.nlu.service.customer_shop import (
             looks_like_open_suggestion,

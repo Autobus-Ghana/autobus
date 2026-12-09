@@ -692,27 +692,124 @@ class CatalogLookup:
     heading: str = ""
 
 
+# Words that describe the conversation, never a product or category.
+_NOT_PRODUCT_WORDS = frozenset(
+    _GENERIC_QUERY_TOKENS
+    | _GENERIC_GIFT_WORDS
+    | _MATCH_STOPWORDS
+    | {
+        "else",
+        "other",
+        "others",
+        "more",
+        "another",
+        "anything",
+        "something",
+        "these",
+        "those",
+        "one",
+        "ones",
+        "too",
+        "also",
+        "different",
+        "rest",
+        "again",
+        "instead",
+        "just",
+        "really",
+        "maybe",
+        "hello",
+        "hi",
+        "hey",
+        "thanks",
+        "thank",
+        "ok",
+        "okay",
+        "yes",
+        "yeah",
+        "no",
+        "show",
+        "see",
+        "want",
+        "need",
+        "like",
+        "looking",
+        "suggest",
+        "recommend",
+        "help",
+        "pick",
+        "choose",
+        "give",
+        "get",
+        "let",
+        "tell",
+        "about",
+        "from",
+        "can",
+        "could",
+        "would",
+        "will",
+        "please",
+        "me",
+        "my",
+        "our",
+        "else",
+    }
+)
+
+
+def content_words(text: str) -> List[str]:
+    """Item words left after greetings, fillers, and 'what else do you have'."""
+    tokens = re.findall(r"[a-z0-9]+", normalize_shop_text(text))
+    words: List[str] = []
+    for token in tokens:
+        if token in _NOT_PRODUCT_WORDS or token in _GIFT_RELATIONS or token in _GENERIC_GIFT_WORDS:
+            continue
+        if len(token) < 3 or token.isdigit():
+            continue
+        words.append(token)
+    return words
+
+
+def looks_like_shop_browse(text: str) -> bool:
+    """True when the shopper wants the catalogue, not a named item.
+
+    'What else do you have' is this. The word 'else' is not a product.
+    """
+    if looks_like_catalog_browse(text) or looks_like_open_suggestion(text):
+        return True
+    if looks_like_generic_stock_inquiry(text):
+        return True
+    raw = normalize_shop_text(text)
+    if not raw or content_words(raw):
+        return False
+    return bool(
+        re.search(r"\b(?:else|other|others|more|another|what|show|have|sell|available)\b", raw)
+    )
+
+
 def extract_catalog_subject(text: str) -> str:
-    """The item, service, or gift to look up. Empty when they did not name one."""
+    """The item, service, or gift to look up. Empty when they did not name one.
+
+    Only content words are returned. 'What else do you have' names nothing.
+    """
     if not (text or "").strip():
         return ""
     if (
         extract_named_relation(text)
         or is_budget_only_message(text)
         or looks_like_open_suggestion(text)
+        or (looks_like_shop_browse(text) and not content_words(text))
     ):
         return ""
     trimmed = _strip_trailing_relation(text)
     remainder = _strip_suggestion_filler(trimmed)
     if remainder and remainder != normalize_shop_text(trimmed):
         trimmed = remainder
-    named = (extract_product_query_name(trimmed) or "").strip()
-    if named and named not in _GENERIC_GIFT_WORDS and is_clear_product_subject(named):
-        return named
-    subject = (extract_browse_subject(trimmed) or "").strip()
-    key = normalize_shop_text(subject)
-    if not key or key in _GENERIC_GIFT_WORDS or key in _GIFT_RELATIONS:
+    words = content_words(trimmed)
+    if not words:
         return ""
+    subject = " ".join(words)
     if not is_clear_product_subject(subject):
         return ""
     return subject
@@ -730,8 +827,21 @@ def plan_catalog_lookup(
     The raw message is never the search string. A recipient ('my boyfriend'),
     a budget, or a whole sentence stays out of the product lookup.
     """
+    # "What else do you have" asks for the catalogue. A saved category from the
+    # previous turn must not turn the word "else" into a product search.
+    if looks_like_shop_browse(user_message) and not content_words(user_message):
+        heading = ""
+        if re.search(r"\b(?:else|other|others|more|another)\b", normalize_shop_text(user_message)):
+            heading = "Here's what else we have."
+        return CatalogLookup(action="browse", heading=heading)
+
     slot_cat = (slot_category or "").strip()
-    if slot_cat and not extract_named_relation(slot_cat) and not _relation_key(slot_cat):
+    if (
+        slot_cat
+        and not extract_named_relation(slot_cat)
+        and not _relation_key(slot_cat)
+        and content_words(slot_cat)
+    ):
         matched = None
         for cat in catalog_categories(catalog):
             if cat.lower() == slot_cat.lower():
@@ -823,6 +933,8 @@ def extract_browse_subject(query: str) -> Optional[str]:
             q = q[: -len(suffix)]
     q = q.strip(" ?.!,")
     q = re.sub(r"^(?:my|our|the|a|an)\s+", "", q).strip()
+    if not content_words(q):
+        return None
     if not q or q in {
         "products",
         "product",
@@ -869,6 +981,8 @@ def _is_searchable_subject(subject: str, user_message: str = "") -> bool:
     """A catalogue query must be the item itself, never the shopper's sentence."""
     raw = (subject or "").strip()
     if not raw or raw.lower() == "that":
+        return False
+    if not content_words(raw):
         return False
     if not is_clear_product_subject(raw) or looks_like_open_suggestion(raw):
         return False
@@ -1479,6 +1593,8 @@ def is_clear_product_subject(name: str) -> bool:
     if extract_named_relation(raw) or is_budget_only_message(raw) or looks_like_open_suggestion(raw):
         return False
     if re.search(r"\b(?:suggest|recommend|recommendation|surprise)\b", normalized):
+        return False
+    if not content_words(normalized):
         return False
     if normalized in _GIFT_RELATIONS or normalized in _GENERIC_GIFT_WORDS:
         return False
